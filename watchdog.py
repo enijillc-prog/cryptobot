@@ -275,10 +275,11 @@ def main():
                 seen_halt = state["halted"]
 
                 # 3) exchange or internet trouble (the bot is alive and retrying)
-                down = bool(state.get("last_error")) and now - state.get("last_ok", now) > a.outage_after
+                down = bool(state.get("last_error")) and now - (state.get("last_ok") or box["started"]) > a.outage_after
                 if down and not exchange_down:
                     risk = " A trade is open and cannot be protected until prices return." if state["qty"] > 0 else ""
-                    alert(f"Exchange unreachable for over {a.outage_after // 60} minutes: {state['last_error'][:120]}.{risk}")
+                    alert(f"Exchange unreachable for over {a.outage_after // 60} minutes: "
+                          f"{' '.join(state['last_error'].split())[:120]}.{risk}")
                 elif exchange_down and not state.get("last_error"):
                     alert("Exchange is reachable again. Bot is catching up on what it missed.")
                 exchange_down = down if state.get("last_error") else False

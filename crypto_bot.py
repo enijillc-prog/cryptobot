@@ -661,7 +661,10 @@ def main():
             df = load_csv(a.csv)
         else:
             print(f"Downloading {a.candles} x {a.timeframe} candles of {a.symbol} from {a.exchange} ...")
-            df = fetch_history(make_exchange(a.exchange), a.symbol, a.timeframe, a.candles)
+            try:
+                df = fetch_history(make_exchange(a.exchange), a.symbol, a.timeframe, a.candles)
+            except Exception as e:
+                sys.exit(f"Could not get market data from {a.exchange}: {' '.join(str(e).split())[:200]}")
         if len(df) < s.ema_trend * 2:
             sys.exit(f"Only {len(df)} candles; need at least {s.ema_trend * 2}.")
         if a.mode == "robust":

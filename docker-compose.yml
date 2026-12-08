@@ -6,7 +6,7 @@ services:
     working_dir: /data
     environment:
       PYTHONUNBUFFERED: "1"
-      EXCHANGE: binance
+      EXCHANGES: "binance kucoin okx kraken coinbase"
       WATCHDOG_FLAGS: ""
       TELEGRAM_TOKEN: ""
       TELEGRAM_CHAT_ID: ""
@@ -690,7 +690,10 @@ configs:
                   df = load_csv(a.csv)
               else:
                   print(f"Downloading {a.candles} x {a.timeframe} candles of {a.symbol} from {a.exchange} ...")
-                  df = fetch_history(make_exchange(a.exchange), a.symbol, a.timeframe, a.candles)
+                  try:
+                      df = fetch_history(make_exchange(a.exchange), a.symbol, a.timeframe, a.candles)
+                  except Exception as e:
+                      sys.exit(f"Could not get market data from {a.exchange}: {' '.join(str(e).split())[:200]}")
               if len(df) < s.ema_trend * 2:
                   sys.exit(f"Only {len(df)} candles; need at least {s.ema_trend * 2}.")
               if a.mode == "robust":
@@ -988,10 +991,11 @@ configs:
                       seen_halt = state["halted"]
 
                       # 3) exchange or internet trouble (the bot is alive and retrying)
-                      down = bool(state.get("last_error")) and now - state.get("last_ok", now) > a.outage_after
+                      down = bool(state.get("last_error")) and now - (state.get("last_ok") or box["started"]) > a.outage_after
                       if down and not exchange_down:
                           risk = " A trade is open and cannot be protected until prices return." if state["qty"] > 0 else ""
-                          alert(f"Exchange unreachable for over {a.outage_after // 60} minutes: {state['last_error'][:120]}.{risk}")
+                          alert(f"Exchange unreachable for over {a.outage_after // 60} minutes: "
+                                f"{' '.join(state['last_error'].split())[:120]}.{risk}")
                       elif exchange_down and not state.get("last_error"):
                           alert("Exchange is reachable again. Bot is catching up on what it missed.")
                       exchange_down = down if state.get("last_error") else False
@@ -1035,15 +1039,25 @@ configs:
       /data/venv/bin/pip install -q --disable-pip-version-check ccxt pandas numpy || echo "pip install failed; using what is already installed"
       PY=/data/venv/bin/python
       echo "===== FILE CHECK ====="
-      printf '%s  %s\n' 63f5a87c2ae2876b3234741d6d98cedff4adff98b2df34dfe3beaf578ee5cf08 /app/crypto_bot.py fe3578e8e184952d9ab93d0fd9ac4c40a19a65af7f5ee3cdb5ee55d22261bc0f /app/watchdog.py | sha256sum -c - || { echo "File check failed: the uploaded code is damaged. Not starting."; sleep infinity; }
+      printf '%s  %s\n' 2736d51bd534d5672a13263ec21cd12b4ff671ba00f8090f6a0626e08d3220fb /app/crypto_bot.py a6298ab27272ca6aed47334fdaf52ffa1b8af891a6b953d433394ad3f57343f6 /app/watchdog.py | sha256sum -c - || { echo "File check failed: the uploaded code is damaged. Not starting."; sleep infinity; }
       echo "===== SELF-TEST ====="
       $$PY /app/crypto_bot.py selftest || { echo "Self-test failed. Not starting."; sleep infinity; }
-      for SYM in BTC/USDT ETH/USDT; do
-        echo "===== BACKTEST $$SYM 1h ====="
-        $$PY /app/crypto_bot.py backtest --symbol $$SYM --timeframe 1h --candles 8000 --exchange "$$EXCHANGE" || echo "Backtest could not run."
-        $$PY /app/crypto_bot.py robust --symbol $$SYM --timeframe 1h --candles 8000 --exchange "$$EXCHANGE" || echo "Robustness check could not run."
+      echo "===== CHOOSING A PRICE SOURCE ====="
+      EX=""
+      for TRY in $$EXCHANGES; do
+        if $$PY -c "import ccxt,sys; d=getattr(ccxt,sys.argv[1])().fetch_ohlcv('BTC/USDT','1h',limit=5); sys.exit(0 if d else 1)" $$TRY >/dev/null 2>&1; then
+          EX=$$TRY; echo "$$TRY: reachable from this server. Using it."; break
+        else
+          echo "$$TRY: not reachable from this server."
+        fi
       done
-      echo "===== STARTING PAPER TRADING (simulated money) ====="
-      $$PY /app/watchdog.py --bot /app/crypto_bot.py --symbol BTC/USDT --timeframe 1h --exchange "$$EXCHANGE" $$WATCHDOG_FLAGS
+      [ -n "$$EX" ] || { echo "No exchange is reachable from this server. Not starting."; sleep infinity; }
+      for SYM in BTC/USDT ETH/USDT; do
+        echo "===== BACKTEST $$SYM 1h on $$EX ====="
+        $$PY /app/crypto_bot.py backtest --symbol $$SYM --timeframe 1h --candles 8000 --exchange $$EX || echo "Backtest could not run."
+        $$PY /app/crypto_bot.py robust --symbol $$SYM --timeframe 1h --candles 8000 --exchange $$EX || echo "Robustness check could not run."
+      done
+      echo "===== STARTING PAPER TRADING (simulated money) on $$EX ====="
+      $$PY /app/watchdog.py --bot /app/crypto_bot.py --symbol BTC/USDT --timeframe 1h --exchange $$EX $$WATCHDOG_FLAGS
       echo "Watchdog has stopped. The bot is not trading. Container stays idle until someone reviews it."
       sleep infinity

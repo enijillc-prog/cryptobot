@@ -131,7 +131,8 @@ def page():
            '<meta name="viewport" content="width=device-width,initial-scale=1">',
            '<meta http-equiv="refresh" content="60"><meta name="robots" content="noindex">',
            f"<title>Paper bot</title><style>{CSS}</style></head><body><main>"]
-    out.append(f'<h1>Paper trading bot</h1><div class="sub">{esc(name.replace("_", " ") or "no market yet")} '
+    out.append(f'<h1>Paper trading bot</h1><div class="sub">{esc(name.replace("_", " ") or "no market yet")}'
+               f'{" &middot; " + esc(s["strategy"]) if s and s.get("strategy") else ""} '
                f'&middot; simulated money &middot; {datetime.now(timezone.utc):%d %b %Y %H:%M} UTC</div>')
 
     if s is None:
@@ -155,6 +156,7 @@ def page():
             doing = "In a trade" if s["qty"] > 0 else "Watching for an entry"
             out.append(f'<div class="card banner">Running &middot; {doing}<small>Last check {ago(beat)}.</small></div>')
 
+        breakout = s.get("strategy") == "breakout"
         start = s.get("start_cash", 1000.0)
         total = 100 * (eq / start - 1)
         peak = 100 * (eq / s["peak"] - 1) if s.get("peak") else 0
@@ -179,10 +181,10 @@ def page():
             out.append('<div class="card"><h2>Open trade</h2><div class="grid">'
                        + cell("Bought at", money(s["entry"]))
                        + cell("Price now", money(price))
-                       + cell("Stop (sells below)", money(s["stop"]))
+                       + cell("Exit level (sells after a close below)" if breakout else "Stop (sells below)", money(s["stop"]))
                        + cell("Size", f'{s["qty"]:.6f}')
                        + cell("Profit / loss now", money(unreal), tone(unreal))
-                       + cell("If the stop is hit", money(at_stop), tone(at_stop))
+                       + cell("If it sells at that level", money(at_stop), tone(at_stop))
                        + "</div></div>")
         else:
             out.append(f'<div class="card"><h2>Open trade</h2>None. Price now {money(price)}.</div>')
@@ -209,7 +211,9 @@ def page():
                            f'<td>{esc(t["reason"])}</td></tr>')
             out.append("</table></div>")
         else:
-            out.append("No closed trades yet. The bot only buys when an uptrend starts, so this can take days.")
+            out.append("No closed trades yet. This strategy buys only when the price closes above its highest level "
+                       "in 55 days, so it can wait for weeks." if breakout else
+                       "No closed trades yet. The bot only buys when an uptrend starts, so this can take days.")
         out.append("</div>")
 
     log = tail(os.path.join(DATA, "watchdog.log"), 25)
@@ -217,7 +221,7 @@ def page():
                + (esc("\n".join(reversed(log))) if log else "Nothing logged yet.") + "</pre></div>")
     last = [l for l in tail(os.path.join(DATA, "bot.log"), 40) if "price " in l][-1:]
     if last:
-        out.append(f'<div class="card"><h2>Latest hourly reading</h2><pre>{esc(last[0])}</pre></div>')
+        out.append(f'<div class="card"><h2>Latest reading</h2><pre>{esc(last[0])}</pre></div>')
     out.append("<footer>Read-only. Simulated money, no real orders. Refreshes every minute.</footer></main></body></html>")
     return "".join(out).encode()
 

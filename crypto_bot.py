@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Crypto trend-following bot v3: BACKTEST and PAPER (demo) trading only.
+Crypto trend-following bot v4: BACKTEST and PAPER (demo) trading only.
 
 It never places real orders and needs no API keys. It reads public price
 candles from an exchange, decides when to enter and exit, and tracks a
@@ -31,6 +31,13 @@ HOW IT DECIDES (long only, spot, no leverage)
     - price hits the trailing stop (highest close since entry minus ATR x multiple)
     - or the fast EMA drops back below the slow EMA
   Size: each trade risks a fixed % of the account between entry and stop.
+
+SECOND STRATEGY: --strategy breakout (meant for --timeframe 1d)
+  Enter when a candle closes above the highest high of the previous 55 candles.
+  Exit when a candle closes below the lowest low of the previous 20 candles.
+  Size: a fixed share of the account (--max-position, e.g. 50 for half).
+  It has no intraday stop: exits happen only after a close below the exit
+  level, which is the rule that was tested. The kill switch still applies.
 
 RISK GUARDS
     - Kill switch: account falls X% from its peak -> close everything, stop for good.
@@ -69,6 +76,9 @@ class Settings:
     adx_min: float = 20.0
     max_atr_pct: float = 5.0
     reentry: int = 1
+    strategy: str = "trend"
+    breakout_enter: int = 55
+    breakout_exit: int = 20
     # money management (percent values)
     start_cash: float = 1000.0
     risk_per_trade: float = 1.0
@@ -93,9 +103,12 @@ HELP = {
     "adx_min": "only enter if ADX is above this; 0 = off",
     "max_atr_pct": "skip entries if ATR is above this %% of price; 0 = off",
     "reentry": "1 = re-enter a still-valid uptrend after a stop-out; 0 = off",
+    "strategy": "trend = hourly EMA trend-following; breakout = buy new highs, sell new lows (use with 1d)",
+    "breakout_enter": "breakout: buy on a close above the highest high of this many candles",
+    "breakout_exit": "breakout: sell on a close below the lowest low of this many candles",
     "start_cash": "starting simulated balance",
     "risk_per_trade": "%% of account risked per trade",
-    "max_position": "max %% of account in one position",
+    "max_position": "max %% of account in one position (breakout: the share invested per trade)",
     "fee": "%% exchange fee per side",
     "slippage": "%% assumed slippage on normal entries and exits",
     "stop_slippage": "%% assumed slippage when a stop or the kill switch sells (worse fills)",
@@ -161,6 +174,11 @@ def synthetic(n=6000, seed=7):
 
 
 # --------------------------------------------------------------- indicators
+def warmup(s):
+    """Candles needed before signals are allowed."""
+    return (s.breakout_enter if s.strategy == "breakout" else s.ema_trend) + 1
+
+
 def add_indicators(df, s):
     df = df.copy()
     c, h, l = df["close"], df["high"], df["low"]
@@ -183,6 +201,17 @@ def add_indicators(df, s):
     minus_di = 100 * pd.Series(minus_dm, index=df.index).ewm(alpha=a, adjust=False).mean() / tr_s
     dx = 100 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, np.nan)
     df["adx"] = dx.ewm(alpha=a, adjust=False).mean().fillna(0)
+
+    if s.strategy == "breakout":
+        hi = h.rolling(s.breakout_enter).max().shift(1)       # highest high BEFORE this candle
+        lo = l.rolling(s.breakout_exit).min().shift(1)        # lowest low BEFORE this candle
+        df["exit_level"] = lo
+        df["enter"] = c > hi
+        df["ok"] = df["enter"]
+        df["exit"] = c < lo
+        df.loc[df.index[: warmup(s)], ["ok", "enter", "exit"]] = False
+        return df
+    df["exit_level"] = np.nan
 
     ok = (df["ema_fast"] > df["ema_slow"]) & (c > df["ema_trend"])
     if s.adx_min > 0:
@@ -267,15 +296,21 @@ class Account:
         return bool(self.s.reentry and ok and self.last_exit_high > 0 and close > self.last_exit_high)
 
     # ---- orders
-    def buy(self, price, atr, ts):
+    def buy(self, price, atr, ts, level=None):
         s = self.s
         fill = price * (1 + s.slippage / 100)
-        stop = fill - s.atr_mult * atr
-        if atr <= 0 or stop <= 0:
-            return False
-        qty = self.cash * (s.risk_per_trade / 100) / (fill - stop)
         cap = self.cash * min(s.max_position, 100) / 100
-        qty = min(qty, cap / (fill * (1 + s.fee / 100)))        # never borrow
+        if s.strategy == "breakout":
+            stop = level                                         # the exit level, not an intraday stop
+            if stop is None or not 0 < stop < fill:
+                return False
+            qty = cap / (fill * (1 + s.fee / 100))               # a fixed share of the account
+        else:
+            stop = fill - s.atr_mult * atr
+            if atr <= 0 or stop <= 0:
+                return False
+            qty = self.cash * (s.risk_per_trade / 100) / (fill - stop)
+            qty = min(qty, cap / (fill * (1 + s.fee / 100)))     # never borrow
         if qty <= 0:
             return False
         cost = qty * fill * (1 + s.fee / 100)
@@ -310,10 +345,15 @@ class Account:
         self.entry_ts = 0
         return trade
 
-    def trail(self, close, atr):
-        """Raise the stop as price makes new highs. The stop never moves down."""
+    def trail(self, close, atr, level=None):
+        """Trend: raise the stop as price makes new highs; it never moves down.
+        Breakout: track the current exit level (the lowest low of recent candles)."""
         self.high = max(self.high, close)
-        self.stop = max(self.stop, self.high - self.s.atr_mult * atr)
+        if self.s.strategy == "breakout":
+            if level is not None and 0 < level < self.high:
+                self.stop = float(level)
+        else:
+            self.stop = max(self.stop, self.high - self.s.atr_mult * atr)
 
 
 # ----------------------------------------------------------------- backtest
@@ -321,7 +361,8 @@ def backtest(df, s):
     df = add_indicators(df, s)
     acct = Account(s)
     o, h, l, c = (df[k].values for k in ("open", "high", "low", "close"))
-    atr, enter, exit_, ok, ts = (df[k].values for k in ("atr", "enter", "exit", "ok", "ts"))
+    atr, enter, exit_, ok, ts, lvl = (df[k].values for k in ("atr", "enter", "exit", "ok", "ts", "exit_level"))
+    hard_stop = s.strategy != "breakout"           # breakout exits on closes only
     curve, in_market, halted_at = [], 0, None
     for i in range(1, len(df)):
         # 1) act at this candle's open on what the previous closed candle said
@@ -332,11 +373,11 @@ def backtest(df, s):
         elif acct.qty == 0 and (enter[i - 1] or acct.wants_reentry(ok[i - 1], c[i - 1])):
             why = acct.entry_block(ts[i], acct.cash)
             if why is None:
-                acct.buy(o[i], atr[i - 1], ts[i])
+                acct.buy(o[i], atr[i - 1], ts[i], lvl[i - 1])
             elif why in acct.blocked:
                 acct.blocked[why] += 1
         # 2) during the candle: trailing stop (a gap below the stop fills at the open)
-        if acct.qty > 0 and l[i] <= acct.stop:
+        if hard_stop and acct.qty > 0 and l[i] <= acct.stop:
             acct.sell(min(acct.stop, o[i]), ts[i], "stop")
         # 3) during the candle: kill switch at the price where the drawdown limit is crossed
         floor = acct.kill_floor()
@@ -345,7 +386,7 @@ def backtest(df, s):
             acct.halted, halted_at = True, ts[i]
         # 4) at the close: move the stop up, then check the guards
         if acct.qty > 0:
-            acct.trail(c[i], atr[i])
+            acct.trail(c[i], atr[i], lvl[i])
             in_market += 1
         if not ok[i]:
             acct.last_exit_high = 0.0
@@ -367,7 +408,7 @@ def stats(acct, curve, df, s):
     for p in pnls:
         streak = streak + 1 if p <= 0 else 0
         worst = max(worst, streak)
-    w = min(s.ema_trend + 1, len(df) - 1)
+    w = min(warmup(s), len(df) - 1)
     return {
         "ret": (end / start - 1) * 100,
         "max_dd": ((curve - peak) / peak).min() * 100,
@@ -418,18 +459,30 @@ def robust(df, s):
     """Backtest the chosen settings and 8 neighbours. A real edge survives small changes."""
     print("\n============== ROBUSTNESS CHECK ==============")
     print("Same data, 9 nearby settings. You want most of them profitable and similar.\n")
-    print(f"{'fast/slow':>10} {'ATR x':>6} {'return':>9} {'max DD':>8} {'trades':>7} {'1st half':>9} {'2nd half':>9}")
     rets = []
-    for scale in (0.75, 1.0, 1.25):
-        for mult in (s.atr_mult - 0.5, s.atr_mult, s.atr_mult + 0.5):
-            v = replace(s, ema_fast=max(2, round(s.ema_fast * scale)),
-                        ema_slow=max(3, round(s.ema_slow * scale)), atr_mult=mult)
+    if s.strategy == "breakout":
+        print(f"{'enter/exit':>10} {'return':>10} {'max DD':>8} {'trades':>7} {'1st half':>9} {'2nd half':>9}")
+        variants = [(replace(s, breakout_enter=max(3, round(s.breakout_enter * k)),
+                             breakout_exit=max(2, round(s.breakout_exit * k))), k == 1.0)
+                    for k in (0.5, 0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0)]
+        for v, mine in variants:
             acct, curve, d, _, _ = backtest(df, v)
             r = stats(acct, curve, d, v)
             rets.append(r["ret"])
-            mark = "  <- yours" if scale == 1.0 and mult == s.atr_mult else ""
-            print(f"{v.ema_fast:>4}/{v.ema_slow:<5} {mult:>6.1f} {r['ret']:>+8.2f}% {r['max_dd']:>7.2f}% "
-                  f"{r['trades']:>7} {r['half1']:>+8.2f}% {r['half2']:>+8.2f}%{mark}")
+            print(f"{v.breakout_enter:>5}/{v.breakout_exit:<4} {r['ret']:>+9.2f}% {r['max_dd']:>7.2f}% "
+                  f"{r['trades']:>7} {r['half1']:>+8.2f}% {r['half2']:>+8.2f}%{'  <- yours' if mine else ''}")
+    else:
+        print(f"{'fast/slow':>10} {'ATR x':>6} {'return':>9} {'max DD':>8} {'trades':>7} {'1st half':>9} {'2nd half':>9}")
+        for scale in (0.75, 1.0, 1.25):
+            for mult in (s.atr_mult - 0.5, s.atr_mult, s.atr_mult + 0.5):
+                v = replace(s, ema_fast=max(2, round(s.ema_fast * scale)),
+                            ema_slow=max(3, round(s.ema_slow * scale)), atr_mult=mult)
+                acct, curve, d, _, _ = backtest(df, v)
+                r = stats(acct, curve, d, v)
+                rets.append(r["ret"])
+                mark = "  <- yours" if scale == 1.0 and mult == s.atr_mult else ""
+                print(f"{v.ema_fast:>4}/{v.ema_slow:<5} {mult:>6.1f} {r['ret']:>+8.2f}% {r['max_dd']:>7.2f}% "
+                      f"{r['trades']:>7} {r['half1']:>+8.2f}% {r['half2']:>+8.2f}%{mark}")
     good = sum(1 for x in rets if x > 0)
     print(f"\nProfitable: {good} of 9.   Range: {min(rets):+.2f}% to {max(rets):+.2f}%")
     if good <= 4:
@@ -473,8 +526,10 @@ def paper(ex, symbol, timeframe, s, state_file, trades_file, reset_kill=False, p
             saved = json.load(f)
         say(f"Resuming from {state_file}")
     extra = {"last_ts": saved.pop("last_ts", 0), "last_ok": saved.pop("last_ok", 0),
-             "heartbeat": 0, "last_error": "", "last_price": saved.pop("last_price", 0)}
-    for k in ("heartbeat", "last_error"):
+             "heartbeat": 0, "last_error": "", "last_price": saved.pop("last_price", 0),
+             "strategy": s.strategy, "timeframe": timeframe}
+    hard_stop = s.strategy != "breakout"           # breakout exits on closes only
+    for k in ("heartbeat", "last_error", "strategy", "timeframe"):
         saved.pop(k, None)
     acct = Account(s, saved or None)
     if reset_kill and acct.halted:
@@ -499,17 +554,17 @@ def paper(ex, symbol, timeframe, s, state_file, trades_file, reset_kill=False, p
             df = add_indicators(to_frame(raw), s)
             closed = df.iloc[:-1]                      # the last row is still forming
             price = float(df["close"].iloc[-1])
-            now = int(df["ts"].iloc[-1]) + int((time.time() * 1000) % tf_ms)
+            now = int(time.time() * 1000)
             new = closed[closed["ts"] > extra["last_ts"]] if extra["last_ts"] else closed.tail(1)
 
             # A) every finished candle not yet processed, oldest first (catches up after downtime)
             if len(new) > 1:
                 say(f"Catching up on {len(new)} candles missed while offline.")
             for k in new.itertuples():
-                if acct.qty > 0 and k.low <= acct.stop:
+                if hard_stop and acct.qty > 0 and k.low <= acct.stop:
                     sold(acct.sell(min(acct.stop, k.open), k.ts + tf_ms - 1, "stop"))
                 if acct.qty > 0:
-                    acct.trail(k.close, k.atr)
+                    acct.trail(k.close, k.atr, k.exit_level)
                 if not k.ok:
                     acct.last_exit_high = 0.0
                 if acct.update_guards(k.ts, acct.equity(k.close)):
@@ -517,7 +572,7 @@ def paper(ex, symbol, timeframe, s, state_file, trades_file, reset_kill=False, p
                 extra["last_ts"] = int(k.ts)
 
             # B) every poll, at the live price: stop and kill switch
-            if acct.qty > 0 and price <= acct.stop:
+            if hard_stop and acct.qty > 0 and price <= acct.stop:
                 sold(acct.sell(price, now, "stop"))
             floor = acct.kill_floor()
             if not acct.halted and floor is not None and acct.equity(price) <= floor:
@@ -537,10 +592,12 @@ def paper(ex, symbol, timeframe, s, state_file, trades_file, reset_kill=False, p
                         say(f"Entry signal skipped: {why}.")
                         if why in acct.blocked:
                             acct.blocked[why] += 1
-                    elif acct.buy(price, float(k["atr"]), now):
-                        say(f"BUY {acct.qty:.6f} at {acct.entry:.2f}  stop {acct.stop:.2f}")
+                    elif acct.buy(price, float(k["atr"]), now, float(k["exit_level"])):
+                        say(f"BUY {acct.qty:.6f} at {acct.entry:.2f}  "
+                            f"{'stop' if hard_stop else 'exit level'} {acct.stop:.2f}")
                 eq = acct.equity(price)
-                pos = f"in position, stop {acct.stop:.2f}" if acct.qty > 0 else "no position"
+                pos = (f"in position, {'stop' if hard_stop else 'exit level'} {acct.stop:.2f}"
+                       if acct.qty > 0 else "no position")
                 say(f"price {price:.2f}  equity {eq:,.2f}  from peak {100 * (eq / acct.peak - 1):+.1f}%  "
                     f"ADX {k['adx']:.0f}  ATR {k['atr_pct']:.1f}%  {pos}")
 
@@ -627,6 +684,24 @@ def selftest():
     b = Account(s, json.loads(json.dumps(a.state())))
     check("account survives save and restore unchanged", a.state() == b.state())
 
+    # breakout strategy
+    bs = replace(s, strategy="breakout", max_position=50.0, max_drawdown=0.0, daily_loss_limit=0.0, max_loss_streak=0)
+    full, part = add_indicators(df, bs), add_indicators(df.iloc[:3000], bs)
+    check("breakout: signals never use future prices",
+          all((full[c].iloc[:3000].values == part[c].values).all() for c in ("enter", "exit")))
+    acct, curve, _, _, _ = backtest(df, bs)
+    booked = acct.cash + (acct.entry_cost if acct.qty > 0 else 0)
+    check("breakout: books balance and trades happen",
+          len(acct.trades) > 3 and abs(bs.start_cash + sum(t["pnl"] for t in acct.trades) - booked) < 0.05)
+    check("breakout: exits only on closes, never an intraday stop",
+          all(t["reason"] == "trend ended" for t in acct.trades))
+    a = Account(bs)
+    a.buy(100.0, 2.0, 0, 90.0)
+    check("breakout: invests the set share of the account (50%)", abs(a.entry_cost - 500.0) < 0.01 and a.stop == 90.0)
+    a = Account(bs)
+    check("breakout: refuses to buy without a valid exit level below the price",
+          not a.buy(100.0, 2.0, 0, 120.0) and not a.buy(100.0, 2.0, 0, float("nan")) and a.cash == 1000.0)
+
     print(f"\n{sum(results)} of {len(results)} checks passed.\n")
     return all(results)
 
@@ -665,8 +740,8 @@ def main():
                 df = fetch_history(make_exchange(a.exchange), a.symbol, a.timeframe, a.candles)
             except Exception as e:
                 sys.exit(f"Could not get market data from {a.exchange}: {' '.join(str(e).split())[:200]}")
-        if len(df) < s.ema_trend * 2:
-            sys.exit(f"Only {len(df)} candles; need at least {s.ema_trend * 2}.")
+        if len(df) < warmup(s) * 2:
+            sys.exit(f"Only {len(df)} candles; need at least {warmup(s) * 2}.")
         if a.mode == "robust":
             robust(df, s)
             return

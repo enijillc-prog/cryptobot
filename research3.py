@@ -36,17 +36,17 @@ DEV = (2007, 2017)
 EXAM_FROM = 2018
 UA = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"}
 
-# name, yahoo symbol, stooq symbol, kind, cost per trade side (fraction)
+# name, yahoo symbol, stooq symbol, FRED series (closing prices only), kind, cost per trade side (fraction)
 INSTRUMENTS = [
-    ("EUR/USD", "EURUSD=X", "eurusd", "fx", 0.0002),
-    ("GBP/USD", "GBPUSD=X", "gbpusd", "fx", 0.0002),
-    ("USD/JPY", "USDJPY=X", "usdjpy", "fx", 0.0002),
-    ("AUD/USD", "AUDUSD=X", "audusd", "fx", 0.0002),
-    ("USD/ZAR", "USDZAR=X", "usdzar", "fx", 0.0010),
-    ("Gold (GLD fund)", "GLD", "gld.us", "fund", 0.0003),
-    ("Silver (SLV fund)", "SLV", "slv.us", "fund", 0.0003),
-    ("US 500 stocks (SPY fund)", "SPY", "spy.us", "fund", 0.0003),
-    ("US tech 100 (QQQ fund)", "QQQ", "qqq.us", "fund", 0.0003),
+    ("EUR/USD", "EURUSD=X", "eurusd", "DEXUSEU", "fx", 0.0002),
+    ("GBP/USD", "GBPUSD=X", "gbpusd", "DEXUSUK", "fx", 0.0002),
+    ("USD/JPY", "USDJPY=X", "usdjpy", "DEXJPUS", "fx", 0.0002),
+    ("AUD/USD", "AUDUSD=X", "audusd", "DEXUSAL", "fx", 0.0002),
+    ("USD/ZAR", "USDZAR=X", "usdzar", "DEXSFUS", "fx", 0.0010),
+    ("Gold (GLD fund)", "GLD", "gld.us", None, "fund", 0.0003),
+    ("Silver (SLV fund)", "SLV", "slv.us", None, "fund", 0.0003),
+    ("US 500 stocks (SPY fund)", "SPY", "spy.us", None, "fund", 0.0003),
+    ("US tech 100 (QQQ fund)", "QQQ", "qqq.us", "NASDAQCOM", "fund", 0.0003),
 ]
 
 
@@ -78,12 +78,39 @@ def from_yahoo(sym):
     raise RuntimeError(f"Yahoo: {err}")
 
 
+def from_yfinance(sym):
+    import yfinance as yf
+    h = yf.Ticker(sym).history(start="2000-01-01", auto_adjust=True)
+    if h is None or len(h) < 500:
+        raise RuntimeError("yfinance: no usable data")
+    df = pd.DataFrame({"date": pd.to_datetime(h.index, utc=True).normalize(), "open": h["Open"].values,
+                       "high": h["High"].values, "low": h["Low"].values, "close": h["Close"].values}).dropna()
+    df = df[(df[["open", "high", "low", "close"]] > 0).all(axis=1)]
+    return df.drop_duplicates("date").sort_values("date").reset_index(drop=True)
+
+
+def from_fred(series):
+    """Closing prices only. A signal is then traded at the NEXT day's close (one day slower)."""
+    if not series:
+        raise RuntimeError("FRED: no series for this instrument")
+    txt = get(f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series}&cosd=2000-01-01")
+    df = pd.read_csv(io.StringIO(txt))
+    df.columns = ["date", "close"]
+    df["close"] = pd.to_numeric(df["close"], errors="coerce")
+    df = df.dropna()
+    if len(df) < 500:
+        raise RuntimeError("FRED: " + " ".join(txt.split())[:80])
+    df["date"] = pd.to_datetime(df["date"], utc=True)
+    df["open"] = df["high"] = df["low"] = df["close"]
+    return df.sort_values("date").reset_index(drop=True)[["date", "open", "high", "low", "close"]]
+
+
 def from_stooq(sym):
     txt = get(f"https://stooq.com/q/d/l/?s={sym}&i=d")
-    df = pd.read_csv(io.StringIO(txt))
+    df = pd.read_csv(io.StringIO(txt)) if txt.lstrip().lower().startswith("date") else pd.DataFrame()
     df.columns = [c.lower() for c in df.columns]
     if "close" not in df.columns or len(df) < 500:
-        raise RuntimeError("Stooq: no usable data")
+        raise RuntimeError("Stooq: " + " ".join(txt.split())[:80])
     df["date"] = pd.to_datetime(df["date"], utc=True)
     df = df[df["date"] >= "2000-01-01"].dropna(subset=["open", "high", "low", "close"])
     return df.sort_values("date").reset_index(drop=True)[["date", "open", "high", "low", "close"]]
@@ -220,16 +247,23 @@ def main():
         verdicts["MADE-UP FUND"] = study("MADE-UP FUND", synthetic(), "fund", 0.0003)
         verdicts["MADE-UP PAIR"] = study("MADE-UP PAIR", synthetic(seed=9, drift=0.0), "fx", 0.0002)
     else:
-        for name, ysym, ssym, kind, cost in INSTRUMENTS:
-            df, src = None, ""
-            for label, fn, sym in (("Yahoo", from_yahoo, ysym), ("Stooq", from_stooq, ssym)):
+        dead = set()
+        for name, ysym, ssym, fsym, kind, cost in INSTRUMENTS:
+            df, src, errs = None, "", []
+            for label, fn, sym in (("yfinance", from_yfinance, ysym), ("Yahoo", from_yahoo, ysym),
+                                   ("Stooq", from_stooq, ssym), ("FRED closing prices", from_fred, fsym)):
+                if label in dead:
+                    continue
                 try:
                     df, src = fn(sym), label
                     break
                 except Exception as e:
-                    print(f"\n{name}: {label} failed ({' '.join(str(e).split())[:100]})")
+                    errs.append(f"{label}: {' '.join(str(e).split())[:90]}")
+                    if label in ("yfinance", "Yahoo", "Stooq") and name == INSTRUMENTS[0][0]:
+                        dead.add(label)              # refused on the first try: do not hammer it
             if df is None:
-                verdicts[name] = {}
+                print(f"\n{name}: no data ({' | '.join(errs) or 'every source already refused this server'})")
+                verdicts[name] = {s: None for s in STRATEGIES}
                 continue
             df, dropped = clean(df)
             v = study(name, df, kind, cost)
@@ -237,7 +271,7 @@ def main():
             verdicts[name] = v
             time.sleep(1)
     print("\n======================= VERDICT =======================")
-    mark = lambda x: "PASS" if x else "no data" if x is None else "FAIL"
+    mark = lambda x: "no data" if x is None else "PASS" if x else "FAIL"
     for name, v in verdicts.items():
         print(f"{name:<26}" + "   ".join(f"{s.split()[0]} {mark(v.get(s))}" for s in STRATEGIES))
     print("\nRESEARCH FINISHED")

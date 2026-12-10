@@ -1,4 +1,4 @@
-# Crypto paper-trading bot (simulated money only) supervised by its watchdog.
+# Paper-trading bots (simulated money only), each supervised by its watchdog, plus a read-only dashboard.
 services:
   bot:
     image: python:3.12-slim
@@ -12,6 +12,33 @@ services:
       BACKTEST_CANDLES: "3300"
       BOT_FLAGS: "--strategy breakout --max-position 50 --max-drawdown 35 --daily-loss-limit 0 --max-loss-streak 0"
       WATCHDOG_FLAGS: ""
+      TELEGRAM_TOKEN: ""
+      TELEGRAM_CHAT_ID: ""
+    volumes:
+      - botdata:/data
+    configs:
+      - source: crypto_bot
+        target: /app/crypto_bot.py
+      - source: watchdog
+        target: /app/watchdog.py
+      - source: start
+        target: /app/start.sh
+    command: ["sh", "/app/start.sh"]
+    mem_limit: 1g
+    cpus: 0.5
+  bot-stocks:
+    image: python:3.12-slim
+    restart: unless-stopped
+    working_dir: /data
+    environment:
+      PYTHONUNBUFFERED: "1"
+      BOT_DIR: stocks
+      EXCHANGES: "yahoo"
+      SYMBOL: SPY
+      TIMEFRAME: 1d
+      BACKTEST_CANDLES: "9700"
+      BOT_FLAGS: "--strategy line --max-position 100 --max-drawdown 35 --daily-loss-limit 0 --max-loss-streak 0 --fee 0.03 --slippage 0.02 --stop-slippage 0.05 --poll 900"
+      WATCHDOG_FLAGS: "--no-price-check --frozen-after 2700 --outage-after 3600"
       TELEGRAM_TOKEN: ""
       TELEGRAM_CHAT_ID: ""
     volumes:
@@ -49,7 +76,7 @@ configs:
     content: |
       #!/usr/bin/env python3
       """
-      Crypto trend-following bot v4: BACKTEST and PAPER (demo) trading only.
+      Trend-following bot v5 (crypto, plus stock funds via Yahoo prices): BACKTEST and PAPER (demo) trading only.
 
       It never places real orders and needs no API keys. It reads public price
       candles from an exchange, decides when to enter and exit, and tracks a
@@ -87,6 +114,13 @@ configs:
         Size: a fixed share of the account (--max-position, e.g. 50 for half).
         It has no intraday stop: exits happen only after a close below the exit
         level, which is the rule that was tested. The kill switch still applies.
+
+      THIRD STRATEGY: --strategy line (meant for --timeframe 1d)
+        In while the close is above its 200-candle average, out when it closes below.
+        Same sizing and exit handling as the breakout.
+
+      STOCK FUNDS: --exchange yahoo --symbol SPY --timeframe 1d
+        Reads daily prices from Yahoo Finance (needs: pip install yfinance).
 
       RISK GUARDS
           - Kill switch: account falls X% from its peak -> close everything, stop for good.
@@ -128,6 +162,7 @@ configs:
           strategy: str = "trend"
           breakout_enter: int = 55
           breakout_exit: int = 20
+          line_period: int = 200
           # money management (percent values)
           start_cash: float = 1000.0
           risk_per_trade: float = 1.0
@@ -152,7 +187,8 @@ configs:
           "adx_min": "only enter if ADX is above this; 0 = off",
           "max_atr_pct": "skip entries if ATR is above this %% of price; 0 = off",
           "reentry": "1 = re-enter a still-valid uptrend after a stop-out; 0 = off",
-          "strategy": "trend = hourly EMA trend-following; breakout = buy new highs, sell new lows (use with 1d)",
+          "strategy": "trend = hourly EMA trend-following; breakout = buy new highs, sell new lows; line = above/below a long average (breakout and line: use with 1d)",
+          "line_period": "line: length of the average the close is compared with",
           "breakout_enter": "breakout: buy on a close above the highest high of this many candles",
           "breakout_exit": "breakout: sell on a close below the lowest low of this many candles",
           "start_cash": "starting simulated balance",
@@ -169,7 +205,41 @@ configs:
 
 
       # --------------------------------------------------------------------- data
+      class YahooDaily:
+          """Daily prices for stocks and funds from Yahoo Finance, shaped like a ccxt exchange."""
+          id = "yahoo"
+
+          def parse_timeframe(self, tf):
+              if tf != "1d":
+                  raise ValueError("the yahoo price source only supports --timeframe 1d")
+              return 86400
+
+          def milliseconds(self):
+              return int(time.time() * 1000)
+
+          def fetch_ohlcv(self, symbol, timeframe="1d", since=None, limit=None):
+              import yfinance as yf
+              self.parse_timeframe(timeframe)
+              if since is None:
+                  start = datetime.fromtimestamp(time.time() - (limit or 500) * 1.6 * 86400, timezone.utc)
+              else:
+                  start = datetime.fromtimestamp(since / 1000 - 3 * 86400, timezone.utc)
+              h = yf.Ticker(symbol).history(start=start.strftime("%Y-%m-%d"), auto_adjust=True)
+              if h is None or len(h) == 0:
+                  raise RuntimeError(f"Yahoo returned no prices for {symbol}")
+              h = h.dropna(subset=["Open", "High", "Low", "Close"])
+              rows = [[int(t.timestamp() * 1000), float(o), float(hi), float(lo), float(c), float(v)]
+                      for t, o, hi, lo, c, v in zip(h.index, h["Open"], h["High"], h["Low"], h["Close"], h["Volume"])
+                      if o > 0 and c > 0]
+              if since is not None:
+                  rows = [r for r in rows if r[0] >= since]
+                  return rows[:limit] if limit else rows
+              return rows[-limit:] if limit else rows
+
+
       def make_exchange(name):
+          if name == "yahoo":
+              return YahooDaily()
           import ccxt
           if not hasattr(ccxt, name):
               sys.exit(f"Unknown exchange '{name}'. Try binance, bybit, kucoin, okx.")
@@ -223,9 +293,14 @@ configs:
 
 
       # --------------------------------------------------------------- indicators
+      def closes_only(s):
+          """Strategies that act only on candle closes: no intraday stop, fixed-share sizing."""
+          return s.strategy in ("breakout", "line")
+
+
       def warmup(s):
           """Candles needed before signals are allowed."""
-          return (s.breakout_enter if s.strategy == "breakout" else s.ema_trend) + 1
+          return {"breakout": s.breakout_enter, "line": s.line_period}.get(s.strategy, s.ema_trend) + 1
 
 
       def add_indicators(df, s):
@@ -258,6 +333,14 @@ configs:
               df["enter"] = c > hi
               df["ok"] = df["enter"]
               df["exit"] = c < lo
+              df.loc[df.index[: warmup(s)], ["ok", "enter", "exit"]] = False
+              return df
+          if s.strategy == "line":
+              avg = c.rolling(s.line_period).mean()
+              df["exit_level"] = avg
+              df["enter"] = c > avg
+              df["ok"] = df["enter"]
+              df["exit"] = c < avg
               df.loc[df.index[: warmup(s)], ["ok", "enter", "exit"]] = False
               return df
           df["exit_level"] = np.nan
@@ -349,7 +432,7 @@ configs:
               s = self.s
               fill = price * (1 + s.slippage / 100)
               cap = self.cash * min(s.max_position, 100) / 100
-              if s.strategy == "breakout":
+              if closes_only(s):
                   stop = level                                         # the exit level, not an intraday stop
                   if stop is None or not 0 < stop < fill:
                       return False
@@ -398,7 +481,7 @@ configs:
               """Trend: raise the stop as price makes new highs; it never moves down.
               Breakout: track the current exit level (the lowest low of recent candles)."""
               self.high = max(self.high, close)
-              if self.s.strategy == "breakout":
+              if closes_only(self.s):
                   if level is not None and 0 < level < self.high:
                       self.stop = float(level)
               else:
@@ -411,7 +494,7 @@ configs:
           acct = Account(s)
           o, h, l, c = (df[k].values for k in ("open", "high", "low", "close"))
           atr, enter, exit_, ok, ts, lvl = (df[k].values for k in ("atr", "enter", "exit", "ok", "ts", "exit_level"))
-          hard_stop = s.strategy != "breakout"           # breakout exits on closes only
+          hard_stop = not closes_only(s)                 # breakout and line exit on closes only
           curve, in_market, halted_at = [], 0, None
           for i in range(1, len(df)):
               # 1) act at this candle's open on what the previous closed candle said
@@ -509,7 +592,16 @@ configs:
           print("\n============== ROBUSTNESS CHECK ==============")
           print("Same data, 9 nearby settings. You want most of them profitable and similar.\n")
           rets = []
-          if s.strategy == "breakout":
+          if s.strategy == "line":
+              print(f"{'average':>10} {'return':>10} {'max DD':>8} {'trades':>7} {'1st half':>9} {'2nd half':>9}")
+              for k in (0.5, 0.625, 0.75, 0.875, 1.0, 1.125, 1.25, 1.375, 1.5):
+                  v = replace(s, line_period=max(5, round(s.line_period * k)))
+                  acct, curve, d, _, _ = backtest(df, v)
+                  r = stats(acct, curve, d, v)
+                  rets.append(r["ret"])
+                  print(f"{v.line_period:>10} {r['ret']:>+9.2f}% {r['max_dd']:>7.2f}% "
+                        f"{r['trades']:>7} {r['half1']:>+8.2f}% {r['half2']:>+8.2f}%{'  <- yours' if k == 1.0 else ''}")
+          elif s.strategy == "breakout":
               print(f"{'enter/exit':>10} {'return':>10} {'max DD':>8} {'trades':>7} {'1st half':>9} {'2nd half':>9}")
               variants = [(replace(s, breakout_enter=max(3, round(s.breakout_enter * k)),
                                    breakout_exit=max(2, round(s.breakout_exit * k))), k == 1.0)
@@ -577,7 +669,7 @@ configs:
           extra = {"last_ts": saved.pop("last_ts", 0), "last_ok": saved.pop("last_ok", 0),
                    "heartbeat": 0, "last_error": "", "last_price": saved.pop("last_price", 0),
                    "strategy": s.strategy, "timeframe": timeframe}
-          hard_stop = s.strategy != "breakout"           # breakout exits on closes only
+          hard_stop = not closes_only(s)                 # breakout and line exit on closes only
           for k in ("heartbeat", "last_error", "strategy", "timeframe"):
               saved.pop(k, None)
           acct = Account(s, saved or None)
@@ -751,6 +843,17 @@ configs:
           check("breakout: refuses to buy without a valid exit level below the price",
                 not a.buy(100.0, 2.0, 0, 120.0) and not a.buy(100.0, 2.0, 0, float("nan")) and a.cash == 1000.0)
 
+          # line (long-average) strategy
+          ls = replace(s, strategy="line", max_position=100.0, max_drawdown=0.0, daily_loss_limit=0.0, max_loss_streak=0)
+          full, part = add_indicators(df, ls), add_indicators(df.iloc[:3000], ls)
+          check("line: signals never use future prices",
+                all((full[c].iloc[:3000].values == part[c].values).all() for c in ("enter", "exit")))
+          acct, curve, _, _, _ = backtest(df, ls)
+          booked = acct.cash + (acct.entry_cost if acct.qty > 0 else 0)
+          check("line: books balance, trades happen, exits only on closes",
+                len(acct.trades) > 3 and abs(ls.start_cash + sum(t["pnl"] for t in acct.trades) - booked) < 0.05
+                and all(t["reason"] == "trend ended" for t in acct.trades))
+
           print(f"\n{sum(results)} of {len(results)} checks passed.\n")
           return all(results)
 
@@ -758,8 +861,9 @@ configs:
       # --------------------------------------------------------------------- main
       def main():
           p = argparse.ArgumentParser(description="Crypto bot: backtest and paper trading only (no real orders).")
-          p.add_argument("mode", choices=["backtest", "robust", "paper", "settings", "selftest"])
-          p.add_argument("--exchange", default="binance", help="price data source: binance, bybit, kucoin, okx ...")
+          p.add_argument("mode", choices=["backtest", "robust", "paper", "settings", "selftest", "probe"])
+          p.add_argument("--exchange", default="binance",
+                         help="price data source: binance, bybit, kucoin, okx ... or yahoo for stocks and funds")
           p.add_argument("--symbol", default="BTC/USDT")
           p.add_argument("--timeframe", default="1h")
           p.add_argument("--candles", type=int, default=8000, help="backtest length")
@@ -775,6 +879,12 @@ configs:
 
           if a.mode == "selftest":
               sys.exit(0 if selftest() else 1)
+          if a.mode == "probe":                       # can this server get prices from this source?
+              try:
+                  rows = make_exchange(a.exchange).fetch_ohlcv(a.symbol, a.timeframe, limit=5)
+                  sys.exit(0 if rows else 1)
+              except Exception as e:
+                  sys.exit(f"{a.exchange}: {' '.join(str(e).split())[:160]}")
           if a.mode == "settings":
               print("\nCurrent settings (change any with --name value):\n")
               for f in fields(Settings):
@@ -1128,25 +1238,27 @@ configs:
   start:
     content: |
       #!/bin/sh
-      # Starts the paper-trading bot under its watchdog. No real orders, no API keys.
-      cd /data
-      [ -x /data/venv/bin/python ] || python -m venv /data/venv
-      /data/venv/bin/pip install -q --disable-pip-version-check ccxt pandas numpy || echo "pip install failed; using what is already installed"
-      PY=/data/venv/bin/python
+      # Starts one paper-trading bot under its watchdog. No real orders, no API keys.
+      # Each bot keeps its files in its own folder: /data, or /data/$$BOT_DIR when BOT_DIR is set.
+      HOME_DIR=/data$${BOT_DIR:+/$$BOT_DIR}
+      mkdir -p $$HOME_DIR && cd $$HOME_DIR
+      [ -x $$HOME_DIR/venv/bin/python ] || python -m venv $$HOME_DIR/venv
+      $$HOME_DIR/venv/bin/pip install -q --disable-pip-version-check ccxt pandas numpy yfinance || echo "pip install failed; using what is already installed"
+      PY=$$HOME_DIR/venv/bin/python
       echo "===== FILE CHECK ====="
-      printf '%s  %s\n' 40a9356f91c39af9d8a6cf379518b12c3cfda17cc8be40b6de731566b5d3746f /app/crypto_bot.py a6298ab27272ca6aed47334fdaf52ffa1b8af891a6b953d433394ad3f57343f6 /app/watchdog.py | sha256sum -c - || { echo "File check failed: the uploaded code is damaged. Not starting."; sleep infinity; }
+      printf '%s  %s\n' 07047ab4d64d16aa686636f227c2df1569665dd1f4e9d5eafa36012ca0e01b0a /app/crypto_bot.py a6298ab27272ca6aed47334fdaf52ffa1b8af891a6b953d433394ad3f57343f6 /app/watchdog.py | sha256sum -c - || { echo "File check failed: the uploaded code is damaged. Not starting."; sleep infinity; }
       echo "===== SELF-TEST ====="
       $$PY /app/crypto_bot.py selftest || { echo "Self-test failed. Not starting."; sleep infinity; }
       echo "===== CHOOSING A PRICE SOURCE ====="
       EX=""
       for TRY in $$EXCHANGES; do
-        if $$PY -c "import ccxt,sys; d=getattr(ccxt,sys.argv[1])().fetch_ohlcv('BTC/USDT','1h',limit=5); sys.exit(0 if d else 1)" $$TRY >/dev/null 2>&1; then
+        if $$PY /app/crypto_bot.py probe --exchange $$TRY --symbol $$SYMBOL --timeframe $$TIMEFRAME; then
           EX=$$TRY; echo "$$TRY: reachable from this server. Using it."; break
         else
           echo "$$TRY: not reachable from this server."
         fi
       done
-      [ -n "$$EX" ] || { echo "No exchange is reachable from this server. Not starting."; sleep infinity; }
+      [ -n "$$EX" ] || { echo "No price source is reachable from this server. Not starting."; sleep infinity; }
       echo "===== BACKTEST $$SYMBOL $$TIMEFRAME on $$EX ($$BOT_FLAGS) ====="
       $$PY /app/crypto_bot.py backtest --symbol $$SYMBOL --timeframe $$TIMEFRAME --candles $$BACKTEST_CANDLES --exchange $$EX $$BOT_FLAGS || echo "Backtest could not run."
       $$PY /app/crypto_bot.py robust --symbol $$SYMBOL --timeframe $$TIMEFRAME --candles $$BACKTEST_CANDLES --exchange $$EX $$BOT_FLAGS || echo "Robustness check could not run."
@@ -1190,7 +1302,8 @@ configs:
       *{box-sizing:border-box}
       body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
       main{max-width:760px;margin:0 auto;padding:16px}
-      h1{font-size:18px;margin:4px 0 2px}
+      h1{font-size:20px;margin:4px 0 2px}
+      hr{border:0;border-top:2px solid var(--line);margin:22px 0 16px}
       .sub{color:var(--mute);font-size:13px;margin-bottom:14px}
       .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px;margin-bottom:12px}
       .card h2{font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:var(--mute);margin:0 0 10px;font-weight:600}
@@ -1249,14 +1362,20 @@ configs:
               return []
 
 
-      def load():
-          files = sorted(glob.glob(os.path.join(DATA, "paper_state_*.json")), key=os.path.getmtime, reverse=True)
-          if not files:
-              return None, ""
+      def bots():
+          """One entry per bot: the data folder itself, then each sub-folder that holds an account file."""
+          found = []
+          for folder in [DATA] + sorted(glob.glob(os.path.join(DATA, "*", ""))):
+              files = sorted(glob.glob(os.path.join(folder, "paper_state_*.json")), key=os.path.getmtime, reverse=True)
+              if files:
+                  found.append((folder, files[0]))
+          return found
+
+
+      def load(path):
           try:
-              with open(files[0]) as f:
-                  name = os.path.basename(files[0])[len("paper_state_"):-len(".json")]
-                  return json.load(f), name
+              with open(path) as f:
+                  return json.load(f), os.path.basename(path)[len("paper_state_"):-len(".json")]
           except (OSError, ValueError):
               return None, ""
 
@@ -1276,110 +1395,121 @@ configs:
           return f'<div><div class="k">{esc(label)}</div><div class="v {cls}">{value}</div></div>'
 
 
-      def page():
-          now = time.time()
-          s, name = load()
+      STRATEGY_NAMES = {"breakout": "55-day breakout", "line": "200-day average rule", "trend": "hourly trend"}
+
+
+      def render_bot(out, folder, path, now):
+          s, name = load(path)
           stop_note = ""
           try:
-              with open(os.path.join(DATA, "watchdog_stopped.txt")) as f:
+              with open(os.path.join(folder, "watchdog_stopped.txt")) as f:
                   stop_note = f.read().strip()
           except OSError:
               pass
+          if s is None:
+              out.append('<div class="card banner warn">Waiting for the bot<small>Its account file could not be read yet.</small></div>')
+              return
+          closes = s.get("strategy") in ("breakout", "line")
+          market = name.rsplit("_", 1)[0]
+          out.append(f'<h1>{esc(market)}</h1><div class="sub">{esc(STRATEGY_NAMES.get(s.get("strategy"), s.get("strategy", "")))}'
+                     f' &middot; {esc(s.get("timeframe", ""))} candles &middot; simulated money</div>')
+          beat = now - s.get("heartbeat", 0)
+          price = s.get("last_price") or 0
+          eq = s["cash"] + s["qty"] * price
+          if stop_note:
+              out.append(f'<div class="card banner bad">Stopped by the watchdog<small>{esc(stop_note)}</small></div>')
+          elif s.get("halted"):
+              out.append('<div class="card banner bad">Kill switch is on<small>Maximum drawdown was reached. '
+                         'The bot is not trading.</small></div>')
+          elif beat > 3600:
+              out.append(f'<div class="card banner bad">Bot is not responding<small>Last sign of life {ago(beat)}.</small></div>')
+          elif s.get("last_error"):
+              out.append(f'<div class="card banner warn">Price source unreachable<small>{esc(" ".join(s["last_error"].split())[:160])}. '
+                         f'Last good price {ago(now - s.get("last_ok", 0)) if s.get("last_ok") else "never"}.</small></div>')
+          else:
+              doing = "In a trade" if s["qty"] > 0 else "Watching for an entry"
+              out.append(f'<div class="card banner">Running &middot; {doing}<small>Last check {ago(beat)}.</small></div>')
+
+          start = s.get("start_cash", 1000.0)
+          total = 100 * (eq / start - 1)
+          peak = 100 * (eq / s["peak"] - 1) if s.get("peak") else 0
+          trades = s.get("trades", [])
+          wins = [t for t in trades if t["pnl"] > 0]
+          balances = [start]
+          for t in trades:
+              balances.append(balances[-1] + t["pnl"])
+          out.append('<div class="card"><h2>Account</h2>'
+                     f'<div class="big">{money(eq)}</div><div class="k">started with {money(start)}</div>'
+                     '<div class="grid">'
+                     + cell("Since start", pct(total), tone(total))
+                     + cell("From peak", pct(peak), tone(peak))
+                     + cell("Closed trades", f"{len(trades)}")
+                     + cell("Win rate", f"{100 * len(wins) / len(trades):.0f}%" if trades else "&ndash;")
+                     + "</div>" + sparkline(balances) + "</div>")
+
+          if s["qty"] > 0:
+              unreal = s["qty"] * price * (1 - 0.001) - s["entry_cost"]
+              at_stop = s["qty"] * s["stop"] - s["entry_cost"]
+              out.append('<div class="card"><h2>Open trade</h2><div class="grid">'
+                         + cell("Bought at", money(s["entry"]))
+                         + cell("Price now", money(price))
+                         + cell("Exit level (sells after a close below)" if closes else "Stop (sells below)", money(s["stop"]))
+                         + cell("Size", f'{s["qty"]:.6f}')
+                         + cell("Profit / loss now", money(unreal), tone(unreal))
+                         + cell("If it sells at that level", money(at_stop), tone(at_stop))
+                         + "</div></div>")
+          else:
+              out.append(f'<div class="card"><h2>Open trade</h2>None. Price now {money(price)}.</div>')
+
+          paused = s.get("pause_until", 0) / 1000 > now
+          out.append('<div class="card"><h2>Risk guards</h2><div class="grid">'
+                     + cell("Kill switch", "TRIPPED" if s.get("halted") else "Armed", "bad" if s.get("halted") else "good")
+                     + cell("Losing-streak pause",
+                            f'until {datetime.fromtimestamp(s["pause_until"] / 1000, timezone.utc):%d %b %H:%M} UTC' if paused else "Off",
+                            "warn" if paused else "")
+                     + "</div></div>")
+
+          out.append('<div class="card"><h2>Trade history</h2>')
+          if trades:
+              out.append('<div class="scroll"><table><tr><th>Closed (UTC)</th><th>Entry</th><th>Exit</th>'
+                         '<th>P/L</th><th>%</th><th>Why</th></tr>')
+              for t in reversed(trades[-50:]):
+                  c = tone(t["pnl"])
+                  out.append(f'<tr><td>{esc(t["exit_time"])}</td><td>{money(t["entry"])}</td><td>{money(t["exit"])}</td>'
+                             f'<td class="{c}">{t["pnl"]:+.2f}</td><td class="{c}">{t["pnl_pct"]:+.2f}</td>'
+                             f'<td>{esc(t["reason"])}</td></tr>')
+              out.append("</table></div>")
+          else:
+              out.append({"breakout": "No closed trades yet. This strategy buys only when the price closes above its highest "
+                                      "level in 55 days, so it can wait for weeks.",
+                          "line": "No closed trades yet. This strategy holds while the price is above its 200-day average "
+                                  "and sells after a close below it, so trades are months apart."}.get(
+                              s.get("strategy"), "No closed trades yet."))
+          out.append("</div>")
+
+          log = tail(os.path.join(folder, "watchdog.log"), 12)
+          out.append('<div class="card"><h2>Watchdog log</h2><pre>'
+                     + (esc("\n".join(reversed(log))) if log else "Nothing logged yet.") + "</pre></div>")
+          last = [l for l in tail(os.path.join(folder, "bot.log"), 40) if "price " in l][-1:]
+          if last:
+              out.append(f'<div class="card"><h2>Latest reading</h2><pre>{esc(last[0])}</pre></div>')
+
+
+      def page():
+          now = time.time()
           out = ['<!doctype html><html lang="en"><head><meta charset="utf-8">',
                  '<meta name="viewport" content="width=device-width,initial-scale=1">',
                  '<meta http-equiv="refresh" content="60"><meta name="robots" content="noindex">',
-                 f"<title>Paper bot</title><style>{CSS}</style></head><body><main>"]
-          out.append(f'<h1>Paper trading bot</h1><div class="sub">{esc(name.replace("_", " ") or "no market yet")}'
-                     f'{" &middot; " + esc(s["strategy"]) if s and s.get("strategy") else ""} '
-                     f'&middot; simulated money &middot; {datetime.now(timezone.utc):%d %b %Y %H:%M} UTC</div>')
-
-          if s is None:
-              out.append('<div class="card banner warn">Waiting for the bot<small>No account file yet. '
-                         'It appears after the bot receives its first prices.</small></div>')
-          else:
-              beat = now - s.get("heartbeat", 0)
-              price = s.get("last_price") or 0
-              eq = s["cash"] + s["qty"] * price
-              if stop_note:
-                  out.append(f'<div class="card banner bad">Stopped by the watchdog<small>{esc(stop_note)}</small></div>')
-              elif s.get("halted"):
-                  out.append('<div class="card banner bad">Kill switch is on<small>Maximum drawdown was reached. '
-                             'The bot is not trading.</small></div>')
-              elif beat > 600:
-                  out.append(f'<div class="card banner bad">Bot is not responding<small>Last sign of life {ago(beat)}.</small></div>')
-              elif s.get("last_error"):
-                  out.append(f'<div class="card banner warn">Exchange unreachable<small>{esc(" ".join(s["last_error"].split())[:160])}. '
-                             f'Last good price {ago(now - s.get("last_ok", 0)) if s.get("last_ok") else "never"}.</small></div>')
-              else:
-                  doing = "In a trade" if s["qty"] > 0 else "Watching for an entry"
-                  out.append(f'<div class="card banner">Running &middot; {doing}<small>Last check {ago(beat)}.</small></div>')
-
-              breakout = s.get("strategy") == "breakout"
-              start = s.get("start_cash", 1000.0)
-              total = 100 * (eq / start - 1)
-              peak = 100 * (eq / s["peak"] - 1) if s.get("peak") else 0
-              trades = s.get("trades", [])
-              wins = [t for t in trades if t["pnl"] > 0]
-              balances = [start]
-              for t in trades:
-                  balances.append(balances[-1] + t["pnl"])
-              out.append('<div class="card"><h2>Account</h2>'
-                         f'<div class="big">{money(eq)}</div><div class="k">started with {money(start)}</div>'
-                         '<div class="grid">'
-                         + cell("Since start", pct(total), tone(total))
-                         + cell("From peak", pct(peak), tone(peak))
-                         + cell("Closed trades", f"{len(trades)}")
-                         + cell("Win rate", f"{100 * len(wins) / len(trades):.0f}%" if trades else "&ndash;")
-                         + "</div>" + sparkline(balances) + "</div>")
-
-              if s["qty"] > 0:
-                  value = s["qty"] * price
-                  unreal = value * (1 - 0.001) - s["entry_cost"]
-                  at_stop = s["qty"] * s["stop"] - s["entry_cost"]
-                  out.append('<div class="card"><h2>Open trade</h2><div class="grid">'
-                             + cell("Bought at", money(s["entry"]))
-                             + cell("Price now", money(price))
-                             + cell("Exit level (sells after a close below)" if breakout else "Stop (sells below)", money(s["stop"]))
-                             + cell("Size", f'{s["qty"]:.6f}')
-                             + cell("Profit / loss now", money(unreal), tone(unreal))
-                             + cell("If it sells at that level", money(at_stop), tone(at_stop))
-                             + "</div></div>")
-              else:
-                  out.append(f'<div class="card"><h2>Open trade</h2>None. Price now {money(price)}.</div>')
-
-              day_move = 100 * (eq / s["day_start"] - 1) if s.get("day_start") else 0
-              paused = s.get("pause_until", 0) / 1000 > now
-              out.append('<div class="card"><h2>Risk guards</h2><div class="grid">'
-                         + cell("Kill switch", "TRIPPED" if s.get("halted") else "Armed", "bad" if s.get("halted") else "good")
-                         + cell("Today so far", pct(day_move), tone(day_move))
-                         + cell("Losing-streak pause",
-                                f'until {datetime.fromtimestamp(s["pause_until"] / 1000, timezone.utc):%d %b %H:%M} UTC' if paused else "Off",
-                                "warn" if paused else "")
-                         + cell("Losses in a row", f'{s.get("loss_streak", 0)}')
-                         + "</div></div>")
-
-              out.append('<div class="card"><h2>Trade history</h2>')
-              if trades:
-                  out.append('<div class="scroll"><table><tr><th>Closed (UTC)</th><th>Entry</th><th>Exit</th>'
-                             '<th>P/L</th><th>%</th><th>Why</th></tr>')
-                  for t in reversed(trades[-50:]):
-                      c = tone(t["pnl"])
-                      out.append(f'<tr><td>{esc(t["exit_time"])}</td><td>{money(t["entry"])}</td><td>{money(t["exit"])}</td>'
-                                 f'<td class="{c}">{t["pnl"]:+.2f}</td><td class="{c}">{t["pnl_pct"]:+.2f}</td>'
-                                 f'<td>{esc(t["reason"])}</td></tr>')
-                  out.append("</table></div>")
-              else:
-                  out.append("No closed trades yet. This strategy buys only when the price closes above its highest level "
-                             "in 55 days, so it can wait for weeks." if breakout else
-                             "No closed trades yet. The bot only buys when an uptrend starts, so this can take days.")
-              out.append("</div>")
-
-          log = tail(os.path.join(DATA, "watchdog.log"), 25)
-          out.append('<div class="card"><h2>Watchdog log</h2><pre>'
-                     + (esc("\n".join(reversed(log))) if log else "Nothing logged yet.") + "</pre></div>")
-          last = [l for l in tail(os.path.join(DATA, "bot.log"), 40) if "price " in l][-1:]
-          if last:
-              out.append(f'<div class="card"><h2>Latest reading</h2><pre>{esc(last[0])}</pre></div>')
+                 f"<title>Paper bots</title><style>{CSS}</style></head><body><main>"]
+          out.append(f'<div class="sub">Paper trading &middot; {datetime.now(timezone.utc):%d %b %Y %H:%M} UTC</div>')
+          found = bots()
+          if not found:
+              out.append('<div class="card banner warn">Waiting for the bots<small>No account file yet. '
+                         'One appears after a bot receives its first prices.</small></div>')
+          for i, (folder, path) in enumerate(found):
+              if i:
+                  out.append('<hr>')
+              render_bot(out, folder, path, now)
           out.append("<footer>Read-only. Simulated money, no real orders. Refreshes every minute.</footer></main></body></html>")
           return "".join(out).encode()
 

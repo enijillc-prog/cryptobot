@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Crypto trend-following bot v4: BACKTEST and PAPER (demo) trading only.
+Trend-following bot v5 (crypto, plus stock funds via Yahoo prices): BACKTEST and PAPER (demo) trading only.
 
 It never places real orders and needs no API keys. It reads public price
 candles from an exchange, decides when to enter and exit, and tracks a
@@ -38,6 +38,13 @@ SECOND STRATEGY: --strategy breakout (meant for --timeframe 1d)
   Size: a fixed share of the account (--max-position, e.g. 50 for half).
   It has no intraday stop: exits happen only after a close below the exit
   level, which is the rule that was tested. The kill switch still applies.
+
+THIRD STRATEGY: --strategy line (meant for --timeframe 1d)
+  In while the close is above its 200-candle average, out when it closes below.
+  Same sizing and exit handling as the breakout.
+
+STOCK FUNDS: --exchange yahoo --symbol SPY --timeframe 1d
+  Reads daily prices from Yahoo Finance (needs: pip install yfinance).
 
 RISK GUARDS
     - Kill switch: account falls X% from its peak -> close everything, stop for good.
@@ -79,6 +86,7 @@ class Settings:
     strategy: str = "trend"
     breakout_enter: int = 55
     breakout_exit: int = 20
+    line_period: int = 200
     # money management (percent values)
     start_cash: float = 1000.0
     risk_per_trade: float = 1.0
@@ -103,7 +111,8 @@ HELP = {
     "adx_min": "only enter if ADX is above this; 0 = off",
     "max_atr_pct": "skip entries if ATR is above this %% of price; 0 = off",
     "reentry": "1 = re-enter a still-valid uptrend after a stop-out; 0 = off",
-    "strategy": "trend = hourly EMA trend-following; breakout = buy new highs, sell new lows (use with 1d)",
+    "strategy": "trend = hourly EMA trend-following; breakout = buy new highs, sell new lows; line = above/below a long average (breakout and line: use with 1d)",
+    "line_period": "line: length of the average the close is compared with",
     "breakout_enter": "breakout: buy on a close above the highest high of this many candles",
     "breakout_exit": "breakout: sell on a close below the lowest low of this many candles",
     "start_cash": "starting simulated balance",
@@ -120,7 +129,41 @@ HELP = {
 
 
 # --------------------------------------------------------------------- data
+class YahooDaily:
+    """Daily prices for stocks and funds from Yahoo Finance, shaped like a ccxt exchange."""
+    id = "yahoo"
+
+    def parse_timeframe(self, tf):
+        if tf != "1d":
+            raise ValueError("the yahoo price source only supports --timeframe 1d")
+        return 86400
+
+    def milliseconds(self):
+        return int(time.time() * 1000)
+
+    def fetch_ohlcv(self, symbol, timeframe="1d", since=None, limit=None):
+        import yfinance as yf
+        self.parse_timeframe(timeframe)
+        if since is None:
+            start = datetime.fromtimestamp(time.time() - (limit or 500) * 1.6 * 86400, timezone.utc)
+        else:
+            start = datetime.fromtimestamp(since / 1000 - 3 * 86400, timezone.utc)
+        h = yf.Ticker(symbol).history(start=start.strftime("%Y-%m-%d"), auto_adjust=True)
+        if h is None or len(h) == 0:
+            raise RuntimeError(f"Yahoo returned no prices for {symbol}")
+        h = h.dropna(subset=["Open", "High", "Low", "Close"])
+        rows = [[int(t.timestamp() * 1000), float(o), float(hi), float(lo), float(c), float(v)]
+                for t, o, hi, lo, c, v in zip(h.index, h["Open"], h["High"], h["Low"], h["Close"], h["Volume"])
+                if o > 0 and c > 0]
+        if since is not None:
+            rows = [r for r in rows if r[0] >= since]
+            return rows[:limit] if limit else rows
+        return rows[-limit:] if limit else rows
+
+
 def make_exchange(name):
+    if name == "yahoo":
+        return YahooDaily()
     import ccxt
     if not hasattr(ccxt, name):
         sys.exit(f"Unknown exchange '{name}'. Try binance, bybit, kucoin, okx.")
@@ -174,9 +217,14 @@ def synthetic(n=6000, seed=7):
 
 
 # --------------------------------------------------------------- indicators
+def closes_only(s):
+    """Strategies that act only on candle closes: no intraday stop, fixed-share sizing."""
+    return s.strategy in ("breakout", "line")
+
+
 def warmup(s):
     """Candles needed before signals are allowed."""
-    return (s.breakout_enter if s.strategy == "breakout" else s.ema_trend) + 1
+    return {"breakout": s.breakout_enter, "line": s.line_period}.get(s.strategy, s.ema_trend) + 1
 
 
 def add_indicators(df, s):
@@ -209,6 +257,14 @@ def add_indicators(df, s):
         df["enter"] = c > hi
         df["ok"] = df["enter"]
         df["exit"] = c < lo
+        df.loc[df.index[: warmup(s)], ["ok", "enter", "exit"]] = False
+        return df
+    if s.strategy == "line":
+        avg = c.rolling(s.line_period).mean()
+        df["exit_level"] = avg
+        df["enter"] = c > avg
+        df["ok"] = df["enter"]
+        df["exit"] = c < avg
         df.loc[df.index[: warmup(s)], ["ok", "enter", "exit"]] = False
         return df
     df["exit_level"] = np.nan
@@ -300,7 +356,7 @@ class Account:
         s = self.s
         fill = price * (1 + s.slippage / 100)
         cap = self.cash * min(s.max_position, 100) / 100
-        if s.strategy == "breakout":
+        if closes_only(s):
             stop = level                                         # the exit level, not an intraday stop
             if stop is None or not 0 < stop < fill:
                 return False
@@ -349,7 +405,7 @@ class Account:
         """Trend: raise the stop as price makes new highs; it never moves down.
         Breakout: track the current exit level (the lowest low of recent candles)."""
         self.high = max(self.high, close)
-        if self.s.strategy == "breakout":
+        if closes_only(self.s):
             if level is not None and 0 < level < self.high:
                 self.stop = float(level)
         else:
@@ -362,7 +418,7 @@ def backtest(df, s):
     acct = Account(s)
     o, h, l, c = (df[k].values for k in ("open", "high", "low", "close"))
     atr, enter, exit_, ok, ts, lvl = (df[k].values for k in ("atr", "enter", "exit", "ok", "ts", "exit_level"))
-    hard_stop = s.strategy != "breakout"           # breakout exits on closes only
+    hard_stop = not closes_only(s)                 # breakout and line exit on closes only
     curve, in_market, halted_at = [], 0, None
     for i in range(1, len(df)):
         # 1) act at this candle's open on what the previous closed candle said
@@ -460,7 +516,16 @@ def robust(df, s):
     print("\n============== ROBUSTNESS CHECK ==============")
     print("Same data, 9 nearby settings. You want most of them profitable and similar.\n")
     rets = []
-    if s.strategy == "breakout":
+    if s.strategy == "line":
+        print(f"{'average':>10} {'return':>10} {'max DD':>8} {'trades':>7} {'1st half':>9} {'2nd half':>9}")
+        for k in (0.5, 0.625, 0.75, 0.875, 1.0, 1.125, 1.25, 1.375, 1.5):
+            v = replace(s, line_period=max(5, round(s.line_period * k)))
+            acct, curve, d, _, _ = backtest(df, v)
+            r = stats(acct, curve, d, v)
+            rets.append(r["ret"])
+            print(f"{v.line_period:>10} {r['ret']:>+9.2f}% {r['max_dd']:>7.2f}% "
+                  f"{r['trades']:>7} {r['half1']:>+8.2f}% {r['half2']:>+8.2f}%{'  <- yours' if k == 1.0 else ''}")
+    elif s.strategy == "breakout":
         print(f"{'enter/exit':>10} {'return':>10} {'max DD':>8} {'trades':>7} {'1st half':>9} {'2nd half':>9}")
         variants = [(replace(s, breakout_enter=max(3, round(s.breakout_enter * k)),
                              breakout_exit=max(2, round(s.breakout_exit * k))), k == 1.0)
@@ -528,7 +593,7 @@ def paper(ex, symbol, timeframe, s, state_file, trades_file, reset_kill=False, p
     extra = {"last_ts": saved.pop("last_ts", 0), "last_ok": saved.pop("last_ok", 0),
              "heartbeat": 0, "last_error": "", "last_price": saved.pop("last_price", 0),
              "strategy": s.strategy, "timeframe": timeframe}
-    hard_stop = s.strategy != "breakout"           # breakout exits on closes only
+    hard_stop = not closes_only(s)                 # breakout and line exit on closes only
     for k in ("heartbeat", "last_error", "strategy", "timeframe"):
         saved.pop(k, None)
     acct = Account(s, saved or None)
@@ -702,6 +767,17 @@ def selftest():
     check("breakout: refuses to buy without a valid exit level below the price",
           not a.buy(100.0, 2.0, 0, 120.0) and not a.buy(100.0, 2.0, 0, float("nan")) and a.cash == 1000.0)
 
+    # line (long-average) strategy
+    ls = replace(s, strategy="line", max_position=100.0, max_drawdown=0.0, daily_loss_limit=0.0, max_loss_streak=0)
+    full, part = add_indicators(df, ls), add_indicators(df.iloc[:3000], ls)
+    check("line: signals never use future prices",
+          all((full[c].iloc[:3000].values == part[c].values).all() for c in ("enter", "exit")))
+    acct, curve, _, _, _ = backtest(df, ls)
+    booked = acct.cash + (acct.entry_cost if acct.qty > 0 else 0)
+    check("line: books balance, trades happen, exits only on closes",
+          len(acct.trades) > 3 and abs(ls.start_cash + sum(t["pnl"] for t in acct.trades) - booked) < 0.05
+          and all(t["reason"] == "trend ended" for t in acct.trades))
+
     print(f"\n{sum(results)} of {len(results)} checks passed.\n")
     return all(results)
 
@@ -709,8 +785,9 @@ def selftest():
 # --------------------------------------------------------------------- main
 def main():
     p = argparse.ArgumentParser(description="Crypto bot: backtest and paper trading only (no real orders).")
-    p.add_argument("mode", choices=["backtest", "robust", "paper", "settings", "selftest"])
-    p.add_argument("--exchange", default="binance", help="price data source: binance, bybit, kucoin, okx ...")
+    p.add_argument("mode", choices=["backtest", "robust", "paper", "settings", "selftest", "probe"])
+    p.add_argument("--exchange", default="binance",
+                   help="price data source: binance, bybit, kucoin, okx ... or yahoo for stocks and funds")
     p.add_argument("--symbol", default="BTC/USDT")
     p.add_argument("--timeframe", default="1h")
     p.add_argument("--candles", type=int, default=8000, help="backtest length")
@@ -726,6 +803,12 @@ def main():
 
     if a.mode == "selftest":
         sys.exit(0 if selftest() else 1)
+    if a.mode == "probe":                       # can this server get prices from this source?
+        try:
+            rows = make_exchange(a.exchange).fetch_ohlcv(a.symbol, a.timeframe, limit=5)
+            sys.exit(0 if rows else 1)
+        except Exception as e:
+            sys.exit(f"{a.exchange}: {' '.join(str(e).split())[:160]}")
     if a.mode == "settings":
         print("\nCurrent settings (change any with --name value):\n")
         for f in fields(Settings):
